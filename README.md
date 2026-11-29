@@ -1,4 +1,4 @@
-# eventdispatch (TypeScript)
+# @cyan-at/eventdispatch (TypeScript)
 
 TypeScript implementation of [eventdispatch](https://github.com/cyan-at/eventdispatch-spec):
 work runs as **Events**, each constructed from a serialized queue item,
@@ -12,13 +12,13 @@ Runs in browsers, Node.js (20+), Deno and Bun: web-standard APIs only,
 no dependencies. Everything runs on one thread, as async tasks.
 
 ```bash
-npm install eventdispatch
+npm install @cyan-at/eventdispatch
 ```
 
 ## Example
 
 ```ts
-import { Dispatcher, item, type Env } from "eventdispatch";
+import { Dispatcher, item, type Env } from "@cyan-at/eventdispatch";
 
 const d = new Dispatcher("main", { cs: true });
 
@@ -66,7 +66,7 @@ its `finish` runs at completion time, in completion-time order, ties in
 quote order, so a run is deterministic.
 
 ```ts
-import { SimDispatcher, item, type Env } from "eventdispatch";
+import { SimDispatcher, item, type Env } from "@cyan-at/eventdispatch";
 
 const sim = new SimDispatcher("sim");
 sim.register("Move", () => ({
