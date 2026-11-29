@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>eventdispatch tests</title>
+<script type="module">
+  import { runScenarios } from "./runner.mjs";
+  import { runUnitTests } from "./unit.mjs";
+  window.__ed = { runScenarios, runUnitTests };
+  window.__edReady = true;
+</script>

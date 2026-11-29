@@ -1,0 +1,49 @@
+{
+  "name": "eventdispatch",
+  "version": "0.3.0",
+  "description": "Events dispatched from a queue, each finish deciding what runs next. Clockless; runs in browsers, Node.js, Deno and Bun.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cyan-at/typescript-eventdispatch.git"
+  },
+  "homepage": "https://github.com/cyan-at/typescript-eventdispatch#readme",
+  "keywords": [
+    "event",
+    "dispatch",
+    "queue",
+    "semaphore",
+    "simulation"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check:types": "tsc -p tsconfig.test.json",
+    "check:web": "node test/check-web.mjs",
+    "test": "npm run build && npm run check:types && npm run check:web && node test/unit.mjs && node test/conformance.mjs",
+    "test:browser": "node test/browser.mjs",
+    "test:stress": "node test/conformance.mjs --stress 10",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "playwright": "^1.65.1",
+    "typescript": "~5.7.2"
+  }
+}
