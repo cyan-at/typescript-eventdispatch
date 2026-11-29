@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Published on npm as `@cyan-at/eventdispatch`: npm refused the unscoped
+  name as too similar to an existing package. No code changes; 0.3.0 was
+  never published to npm.
+
 ## 0.3.0
 
 First release. Implements eventdispatch spec 0.3: base (core, queue, cs),
