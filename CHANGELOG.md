@@ -2,9 +2,10 @@
 
 ## 0.3.2
 
-- Repository and homepage links now point at
-  `pontlabsai/typescript-eventdispatch` (GitHub org move). The package
-  stays published as `@cyan-at/eventdispatch`. No code changes.
+- Renamed on npm to `@pontlabsai/eventdispatch` (GitHub org move); the
+  old `@cyan-at/eventdispatch` name is superseded. Repository and
+  homepage links now point at `pontlabsai/typescript-eventdispatch`.
+  No code changes.
 
 ## 0.3.1
 

@@ -1,4 +1,4 @@
-# @cyan-at/eventdispatch (TypeScript)
+# @pontlabsai/eventdispatch (TypeScript)
 
 TypeScript implementation of [eventdispatch](https://github.com/pontlabsai/eventdispatch-spec):
 work runs as **Events**, each constructed from a serialized queue item,
@@ -13,15 +13,15 @@ no dependencies. Everything runs on one thread, as async tasks.
 
 ## Install
 
-1. **Package:** [`@cyan-at/eventdispatch` on npm](https://www.npmjs.com/package/@cyan-at/eventdispatch) (browsers, Node.js 20+, Deno, Bun).
-2. **Install:** `npm install @cyan-at/eventdispatch` (Bun: `bun add @cyan-at/eventdispatch`; Deno: `deno add npm:@cyan-at/eventdispatch`).
-3. **Use:** `import { Dispatcher, item } from "@cyan-at/eventdispatch";`.
+1. **Package:** [`@pontlabsai/eventdispatch` on npm](https://www.npmjs.com/package/@pontlabsai/eventdispatch) (browsers, Node.js 20+, Deno, Bun).
+2. **Install:** `npm install @pontlabsai/eventdispatch` (Bun: `bun add @pontlabsai/eventdispatch`; Deno: `deno add npm:@pontlabsai/eventdispatch`).
+3. **Use:** `import { Dispatcher, item } from "@pontlabsai/eventdispatch";`.
 4. **Other languages:** [Python](https://github.com/pontlabsai/python-eventdispatch) · [ROS 2](https://github.com/pontlabsai/ros2_eventdispatch) · [Go](https://github.com/pontlabsai/go-eventdispatch) · [Kotlin](https://github.com/pontlabsai/kotlin-eventdispatch); all follow the [spec](https://github.com/pontlabsai/eventdispatch-spec).
 
 ## Example
 
 ```ts
-import { Dispatcher, item, type Env } from "@cyan-at/eventdispatch";
+import { Dispatcher, item, type Env } from "@pontlabsai/eventdispatch";
 
 const d = new Dispatcher("main", { cs: true });
 
@@ -69,7 +69,7 @@ its `finish` runs at completion time, in completion-time order, ties in
 quote order, so a run is deterministic.
 
 ```ts
-import { SimDispatcher, item, type Env } from "@cyan-at/eventdispatch";
+import { SimDispatcher, item, type Env } from "@pontlabsai/eventdispatch";
 
 const sim = new SimDispatcher("sim");
 sim.register("Move", () => ({

@@ -2,7 +2,7 @@
 import {
   Dispatcher, item, RecordingEvent, SimDispatcher, SimRecordingDispatcher, WallRecordingDispatcher,
   type Env, type Event, type Record,
-} from "@cyan-at/eventdispatch";
+} from "@pontlabsai/eventdispatch";
 
 class Greet implements Event {
   dispatch(_env: Env, args: unknown[]): void {
