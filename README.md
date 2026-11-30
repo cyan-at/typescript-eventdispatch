@@ -16,7 +16,7 @@ no dependencies. Everything runs on one thread, as async tasks.
 1. **Package:** [`@cyan-at/eventdispatch` on npm](https://www.npmjs.com/package/@cyan-at/eventdispatch) (browsers, Node.js 20+, Deno, Bun).
 2. **Install:** `npm install @cyan-at/eventdispatch` (Bun: `bun add @cyan-at/eventdispatch`; Deno: `deno add npm:@cyan-at/eventdispatch`).
 3. **Use:** `import { Dispatcher, item } from "@cyan-at/eventdispatch";`.
-4. **Other languages:** [Python](https://github.com/cyan-at/python-eventdispatch) · [ROS 2](https://github.com/cyan-at/ros2_eventdispatch) · [Go](https://github.com/cyan-at/go-eventdispatch) · [Kotlin](https://github.com/cyan-at/kotlin-eventdispatch); all follow the [spec](https://github.com/pontlabsai/eventdispatch-spec).
+4. **Other languages:** [Python](https://github.com/pontlabsai/python-eventdispatch) · [ROS 2](https://github.com/pontlabsai/ros2_eventdispatch) · [Go](https://github.com/pontlabsai/go-eventdispatch) · [Kotlin](https://github.com/pontlabsai/kotlin-eventdispatch); all follow the [spec](https://github.com/pontlabsai/eventdispatch-spec).
 
 ## Example
 

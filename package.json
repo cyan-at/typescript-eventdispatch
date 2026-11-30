@@ -5,9 +5,9 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cyan-at/typescript-eventdispatch.git"
+    "url": "git+https://github.com/pontlabsai/typescript-eventdispatch.git"
   },
-  "homepage": "https://github.com/cyan-at/typescript-eventdispatch#readme",
+  "homepage": "https://github.com/pontlabsai/typescript-eventdispatch#readme",
   "keywords": [
     "event",
     "dispatch",
