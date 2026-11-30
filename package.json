@@ -1,6 +1,6 @@
 {
   "name": "@cyan-at/eventdispatch",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Events dispatched from a queue, each finish deciding what runs next. Clockless; runs in browsers, Node.js, Deno and Bun.",
   "license": "Apache-2.0",
   "repository": {

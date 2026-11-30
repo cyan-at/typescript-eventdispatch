@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- Repository and homepage links now point at
+  `pontlabsai/typescript-eventdispatch` (GitHub org move). The package
+  stays published as `@cyan-at/eventdispatch`. No code changes.
+
 ## 0.3.1
 
 - Published on npm as `@cyan-at/eventdispatch`: npm refused the unscoped
