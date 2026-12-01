@@ -1,4 +1,4 @@
-import { Deferred, Handoff } from "./event.js";
+import { Deferred, Handoff } from "./core.js";
 
 /** The round counter wraps here (spec cs.md#rounds). */
 export const ROLLOVER = 100;

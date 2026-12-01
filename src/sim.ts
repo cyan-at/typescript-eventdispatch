@@ -1,188 +1,198 @@
-import { type DispatcherOptions, Dispatcher } from "./dispatcher.js";
-import { type Env, type Event, Handoff, type Item } from "./event.js";
+import { type Blackboard, Event, type EventClass, type EventDispatch, Handoff, type Item } from "./core.js";
+import { CSBQCVED, volatileOf } from "./cs.js";
+import { BlackboardQueueCVED } from "./queue.js";
 
-/** A scheduled completion. */
-export interface Scheduled {
-  readonly event: Event;
-  readonly env: Env;
-  readonly args: unknown[];
-  readonly startedAt: number;
-  readonly duration: number;
-  readonly completeAt: number;
-  /** @internal */ readonly seq: number;
-}
+/**
+ * An event that reads its dispatch's clock (the reference's
+ * `ClockedEvent`): the dispatch stamps `startedAt` and `quotedDuration`.
+ */
+export abstract class ClockedEvent extends Event {
+  startedAt: number | null = null;
+  quotedDuration: number | null = null;
 
-export interface SimDispatcherOptions extends Omit<DispatcherOptions, "cs"> {
-  /**
-   * Steps an engine's world from one clock time to the next, before
-   * each completion fires (spec sim.md#world-stepping). Passing it is
-   * what makes an engine attached.
-   */
-  stepWorld?: (from: number, to: number) => void | Promise<void>;
-}
+  /** The dispatch's clock. */
+  now(): number | null {
+    const ed = this.eventDispatch as unknown as { now?: number } | null;
+    return typeof ed?.now === "number" ? ed.now : null;
+  }
 
-/** Completions fired between yields to the host's task queue, so a long run never freezes a page. */
-const YIELD_EVERY = 256;
+  /** Clock time since the event started. */
+  elapsed(): number | null {
+    const now = this.now();
+    return now === null || this.startedAt === null ? null : now - this.startedAt;
+  }
 
-function isCS(it: Item): boolean {
-  return Array.isArray(it) && (it[0] === "CSWait" || it[0] === "CSRelease");
+  /** Elapsed over quoted duration, when there is a positive quote. */
+  progress(): number | null {
+    const e = this.elapsed();
+    return e === null || !this.quotedDuration ? null : e / this.quotedDuration;
+  }
 }
 
 /**
- * A sim dispatch (spec sim.md): a CS queue dispatch whose events quote
- * durations. Its clock, `now`, starts at 0 and moves only when an
- * event completes. One driver fires completions in order of completion
- * time, ties in quote order, so a run is deterministic.
- *
- * An event's `dispatch` returns its quote synchronously (a number
- * >= 0) and does nothing else; its `finish` is the completion step.
- * CSWait and CSRelease stay outside the clock, in their own tasks.
+ * An event on the sim clock (the reference's `SimEvent`): `dispatch`
+ * returns the duration and keeps the arguments; `finish` is the
+ * completion step.
  */
-export class SimDispatcher extends Dispatcher {
-  /** The simulated clock. */
+export abstract class SimEvent extends ClockedEvent {}
+
+interface Pending {
+  at: number;
+  seq: number;
+  id: number;
+}
+
+function isCs(it: Item): boolean {
+  return Array.isArray(it) && (it[0] === "CSWait" || it[0] === "CSRelease");
+}
+
+/** Completions fired between yields to the host, so a long run never freezes a page. */
+const YIELD_EVERY = 256;
+
+/**
+ * The sim level (spec trunk.md#simclockcsbqcved): the reference's
+ * `SimClockCSBQCVED(blackboard, name)`. Its clock, `now`, starts at 0 and
+ * moves only when an event completes; `run` fires one completion per
+ * cycle, soonest first, ties in quote order. A subclass that steps an
+ * engine overrides `stepWorld`.
+ */
+export class SimClockCSBQCVED extends CSBQCVED {
   now = 0;
-  /** Whether an engine is attached (a stepWorld was given). */
-  readonly engineAttached: boolean;
+  /** @internal */ heap: Pending[] = [];
+  /** @internal */ pendingMap = new Map<number, { event: Event; args: unknown[]; seq: number }>();
+  /** @internal */ seq = 0;
+  /** @internal */ csOutstanding = new Set<string>();
+  /** @internal */ fired = 0;
 
-  private readonly stepWorldFn: SimDispatcherOptions["stepWorld"];
-  private readonly heap: { at: number; seq: number; id: number }[] = [];
-  private readonly scheduledMap = new Map<number, Scheduled>();
-  private seq = 0;
-  private readonly outstanding = new Set<string>(); // accepted CSWaits not yet waiting
-  private fired = 0;
-
-  constructor(name: string, options: SimDispatcherOptions = {}) {
-    super(name, { ...options, cs: true });
-    this.stepWorldFn = options.stepWorld;
-    this.engineAttached = options.stepWorld !== undefined;
-  }
-
-  /** Completions scheduled and not yet fired or cancelled. */
-  get scheduledEvents(): number {
-    return this.scheduledMap.size;
-  }
-
-  /** Clock time until the next scheduled completion, or null. */
-  timeToNext(): number | null {
-    const at = this.nextAt();
-    return at === null ? null : at - this.now;
-  }
-
-  /** @internal The earliest live completion time, or null. */
-  nextAt(): number | null {
-    let best: number | null = null;
-    for (const s of this.scheduledMap.values()) if (best === null || s.completeAt < best) best = s.completeAt;
-    return best;
-  }
-
-  /**
-   * Removes a scheduled completion: the event never finishes (spec
-   * sim.md#cancel). An id that is not scheduled does nothing. Returns
-   * whether it cancelled.
-   */
-  cancel(eventId: number): boolean {
-    const s = this.scheduledMap.get(eventId);
-    if (!s) return false;
-    this.scheduledMap.delete(eventId);
-    this.cancelled(s);
-    return true;
-  }
-
-  /** Called when a scheduled event is cancelled. */
-  protected cancelled(_s: Scheduled): void {}
-
-  // -- the driver ------------------------------------------------------
-
-  protected override async run(): Promise<void> {
-    while (this.running) {
-      if (this.queue.length === 0 && this.scheduledMap.size === 0) {
-        await this.idle();
-        continue;
-      }
-      const open = await this.drainCycle();
-      if (this.scheduledMap.size > 0) await this.advanceOne();
-      else if (!open) await Promise.race([this.cs!.changed.wait(), this.idle()]); // a registration, enqueue or stop
-    }
-  }
-
-  /**
-   * One drain: the CS gate as a verdict (spec sim.md#cs). While an
-   * accepted CSWait is not yet waiting, the rest of the queue stays
-   * queued and the driver keeps firing completions.
-   */
-  private async drainCycle(): Promise<boolean> {
-    await Handoff.at("gate");
-    const cs = this.cs!;
-    const { expected, rest } = cs.dispatchWaits(this, this.queue);
-    this.queue = rest;
-    for (const id of expected) this.outstanding.add(id);
-    for (const id of [...this.outstanding]) if (!cs.outstanding([id])) this.outstanding.delete(id);
-    if (this.outstanding.size > 0) return false;
-    const batch = this.queue;
-    this.queue = [];
-    // releases complete by condition, not duration: never quoted
-    for (const it of batch) if (isCS(it)) super.dispatchItem(it);
-    for (const it of batch) if (!isCS(it)) this.dispatchItem(it);
-    return true;
-  }
-
-  /** Quotes an item and schedules its completion; false (logged) if it fails. @internal */
-  override dispatchItem(it: Item): boolean {
-    if (isCS(it)) return super.dispatchItem(it);
+  /** Quotes the event inline and schedules its completion; the CS pair dispatches threaded. */
+  override async doDispatch(blackboard: Blackboard, item: Item): Promise<boolean> {
+    if (!Array.isArray(item) || item.length === 0) return false;
+    if (isCs(item)) return BlackboardQueueCVED.prototype.doDispatch.call(this, blackboard, item);
     try {
-      const { event, env, args } = this.prepare(it);
-      const quote = event.dispatch(env, args);
-      if (typeof quote !== "number" || !Number.isFinite(quote) || quote < 0) {
-        const got = quote instanceof Promise ? "a promise" : String(quote);
-        throw new Error(`sim dispatch must return a duration >= 0 synchronously, got ${got}`);
+      const cls = blackboard[item[0] as string] as EventClass | undefined;
+      if (typeof cls !== "function" || typeof cls.deserialize !== "function") {
+        throw new Error(`no event class registered as ${JSON.stringify(item[0])}`);
       }
-      const s: Scheduled = {
-        event, env, args, startedAt: this.now, duration: quote, completeAt: this.now + quote, seq: this.seq++,
-      };
-      this.scheduledMap.set(env.id, s);
-      this.push({ at: s.completeAt, seq: s.seq, id: env.id });
+      const [ctorArgs, dispatchArgs] = cls.deserialize(this, blackboard, item.slice(1));
+      const event = new cls(...ctorArgs);
+      if (!this.dispatchSwitch) throw new Error("dispatch switch is off");
+      event.eventDispatch = this;
+      // dispatch's return is the duration: it quotes and keeps the arguments
+      const duration = await event.dispatch(this, ...dispatchArgs);
+      if (typeof duration !== "number" || !Number.isFinite(duration) || duration < 0) {
+        throw new Error(`sim-time protocol: dispatch() must return a duration >= 0, got ${String(duration)}`);
+      }
+      if (event instanceof ClockedEvent) {
+        event.startedAt = this.now;
+        event.quotedDuration = duration;
+      }
+      const seq = this.seq++;
+      this.push({ at: this.now + duration, seq, id: event.getId() });
+      this.pendingMap.set(event.getId(), { event, args: dispatchArgs, seq });
       return true;
     } catch (e) {
-      this.logger("warn", `${this.name}: item failed: ${JSON.stringify(it)}`, e);
+      this.logger("warn", `${this.edId}: failed dispatch ${JSON.stringify(item)}`, e);
       return false;
     }
   }
 
-  /** Fires the soonest scheduled completion; returns its event id, or null. */
-  private async advanceOne(): Promise<number | null> {
+  /** Steps the world from `fromT` to `toT`. Base: no world. Engine adapters override. */
+  stepWorld(_fromT: number, _toT: number): unknown {
+    return undefined;
+  }
+
+  /** Whether an engine is attached: true when a subclass overrides `stepWorld`. */
+  get engineAttached(): boolean {
+    return this.stepWorld !== SimClockCSBQCVED.prototype.stepWorld;
+  }
+
+  /** Fires the soonest live completion; its event id, or null. */
+  async advanceOne(): Promise<number | null> {
     for (;;) {
       const top = this.pop();
       if (!top) return null;
-      const s = this.scheduledMap.get(top.id);
-      if (!s || s.seq !== top.seq) continue; // cancelled
+      const entry = this.pendingMap.get(top.id);
+      if (!entry || entry.seq !== top.seq) continue; // cancelled
       // taking it is one step: a cancel from now on is a no-op
-      this.scheduledMap.delete(top.id);
-      if (this.stepWorldFn) await this.stepWorldFn(this.now, s.completeAt);
-      this.now = s.completeAt;
-      this.live++;
-      try {
-        await Handoff.at("finish");
-        await this.complete(s);
-      } finally {
-        this.live--;
-      }
+      this.pendingMap.delete(top.id);
+      await this.stepWorld(this.now, top.at);
+      this.now = top.at;
+      this.threadRegistry.set(top.id, Promise.resolve());
+      await Handoff.at("finish");
+      await this.dispatchFinish(entry.event, ...entry.args);
       if (++this.fired % YIELD_EVERY === 0) await new Promise((r) => setTimeout(r, 0));
       return top.id;
     }
   }
 
-  /** The completion step: finish. */
-  protected async complete(s: Scheduled): Promise<void> {
-    await this.guard("finish", s.env, () => s.event.finish(s.env, s.args));
+  /** @internal Removes a scheduled completion (cancel's first step). */
+  takePending(eventId: number): { event: Event; args: unknown[] } | undefined {
+    const e = this.pendingMap.get(eventId);
+    if (e) this.pendingMap.delete(eventId);
+    return e;
+  }
+
+  /** Removes a scheduled completion: the event never finishes. An unknown id does nothing. */
+  cancel(eventId: number): boolean {
+    return this.takePending(eventId) !== undefined;
+  }
+
+  hasPending(): boolean {
+    return this.pendingMap.size > 0;
+  }
+
+  /** Completions scheduled and not yet fired or cancelled. */
+  get scheduledEvents(): number {
+    return this.pendingMap.size;
+  }
+
+  /** Clock time until the next live completion, or null. */
+  timeToNext(): number | null {
+    let best: number | null = null;
+    for (const [id, e] of this.pendingMap) {
+      const p = this.heap.find((h) => h.id === id && h.seq === e.seq);
+      if (p && (best === null || p.at < best)) best = p.at;
+    }
+    return best === null ? null : best - this.now;
+  }
+
+  /**
+   * The CS gate as a verdict: false while an accepted CSWait is not yet
+   * waiting; never blocks. Once open, CSReleases dispatch threaded.
+   */
+  override async priorCb(blackboard: Blackboard): Promise<unknown> {
+    await Handoff.at("gate");
+    for (const id of await this.dispatchCsWaits(blackboard)) this.csOutstanding.add(id);
+    const s = volatileOf(blackboard);
+    for (const id of [...this.csOutstanding]) if (!s.outstanding([id])) this.csOutstanding.delete(id);
+    if (this.csOutstanding.size > 0) return false;
+    const queue: Item[] = blackboard[this.queueName];
+    const releases = queue.filter((it) => Array.isArray(it) && it[0] === "CSRelease");
+    if (releases.length > 0) {
+      queue.splice(0, queue.length, ...queue.filter((it) => !(Array.isArray(it) && it[0] === "CSRelease")));
+      for (const r of releases) await BlackboardQueueCVED.prototype.doDispatch.call(this, blackboard, r);
+    }
+    return true;
+  }
+
+  /** Idle only when nothing is queued and nothing is scheduled. */
+  override idle(blackboard: Blackboard): boolean {
+    return blackboard[this.queueName].length === 0 && this.pendingMap.size === 0;
+  }
+
+  /** Fires one completion per cycle; gated with nothing scheduled, waits for a registration. */
+  override async afterDrain(blackboard: Blackboard, gateOpen: boolean): Promise<void> {
+    if (this.pendingMap.size > 0) await this.advanceOne();
+    else if (!gateOpen) await volatileOf(blackboard).csCv.waitFor(100);
   }
 
   // -- the heap ----------------------------------------------------------
 
-  private less(a: { at: number; seq: number }, b: { at: number; seq: number }): boolean {
+  /** @internal */ less(a: Pending, b: Pending): boolean {
     return a.at < b.at || (a.at === b.at && a.seq < b.seq);
   }
 
-  private push(e: { at: number; seq: number; id: number }): void {
+  /** @internal */ push(e: Pending): void {
     const h = this.heap;
     h.push(e);
     let i = h.length - 1;
@@ -194,7 +204,7 @@ export class SimDispatcher extends Dispatcher {
     }
   }
 
-  private pop(): { at: number; seq: number; id: number } | undefined {
+  /** @internal */ pop(): Pending | undefined {
     const h = this.heap;
     if (h.length === 0) return undefined;
     const top = h[0];
@@ -203,7 +213,8 @@ export class SimDispatcher extends Dispatcher {
       h[0] = last;
       let i = 0;
       for (;;) {
-        const l = 2 * i + 1, r = l + 1;
+        const l = 2 * i + 1;
+        const r = l + 1;
         let m = i;
         if (l < h.length && this.less(h[l], h[m])) m = l;
         if (r < h.length && this.less(h[r], h[m])) m = r;
@@ -215,3 +226,6 @@ export class SimDispatcher extends Dispatcher {
     return top;
   }
 }
+
+/** @internal so `ed` typed as EventDispatch can reach the clock. */
+export type Clocked = EventDispatch & { now: number };

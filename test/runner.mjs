@@ -2,8 +2,8 @@
 // or process access: the command line (conformance.mjs) and the browser
 // (browser.mjs) feed it the scenarios.
 import {
-  CompositeSemaphore, Dispatcher, Handoff, Loggers, RecordingEvent, SimDispatcher,
-  SimRecordingDispatcher, WallRecordingDispatcher,
+  BlackboardQueueCVED, CSBQCVED, CSRelease, CSWait, CommonEvent, CompositeSemaphore, EventDispatch, Handoff,
+  Loggers, RecordingEvent, SimClockCSBQCVED, SimClockRecordingDispatch, SimEvent, WallClockRecordingDispatch,
 } from "../dist/index.js";
 
 export const IMPLEMENTED = new Set(["queue", "cs", "sim", "recording"]);
@@ -48,6 +48,8 @@ function same(a, b) {
 const show = (v) => JSON.stringify(v);
 
 // -- fixtures (spec conformance/fixtures.md) ----------------------------
+// Events are classes registered on the blackboard by name; the world they
+// trace into lives on the blackboard too (bb.fx_world).
 
 class World {
   trace = [];
@@ -66,31 +68,77 @@ class World {
   openAll() { for (const l of this.latches.values()) l.open(); }
 }
 
+const world = (ev) => ev.blackboard.fx_world;
 const items = (v) => v.filter(Array.isArray);
 
-function fx(w, dispatch, finish) {
-  return () => ({
-    async dispatch(env, a) { await jitter(); return dispatch(env, a); },
-    async finish(env, a) { await jitter(); return finish(env, a); },
-  });
+/** Appends to the dispatch's queue and notifies its cv, as a producer would. */
+function enqueue(bb, ed, list) {
+  if (list.length === 0) return;
+  bb[ed.queueName].push(...list.map((i) => [...i]));
+  bb[ed.cvName].notifyAll();
 }
 
-/** Sim events quote synchronously: no delay in dispatch. */
-function simFx(w, finish) {
-  return () => ({
-    dispatch(_env, a) { return a[1]; },
-    async finish(env, a) { await jitter(); return finish(env, a); },
-  });
+class FxLog extends CommonEvent {
+  async dispatch(_ed, tag) { await jitter(); world(this).add("dispatch", tag); }
+  async finish(_ed, tag) { await jitter(); world(this).add("finish", tag); }
 }
-
-class FxRec extends RecordingEvent {
-  constructor(w) { super(); this.w = w; }
-  dispatch(_env, a) { return a[1]; }
-  async runOutcome(_env, a) {
+class FxThen extends CommonEvent {
+  async dispatch(_ed, tag) { await jitter(); world(this).add("dispatch", tag); }
+  async finish(ed, tag, ...rest) { await jitter(); world(this).add("finish", tag); enqueue(this.blackboard, ed, items(rest)); }
+}
+class FxId extends CommonEvent {
+  async dispatch() { await jitter(); }
+  async finish(_ed, tag) { await jitter(); world(this).add("id", tag, this.getId()); }
+}
+class FxFail extends CommonEvent {
+  async dispatch(_ed, tag) {
     await jitter();
-    this.wake = a[3];
-    if (a.length > 4) this.actualDuration = a[4];
-    return a[2];
+    world(this).add("dispatch", tag);
+    throw new Error("FxFail: dispatch error (expected)");
+  }
+  async finish(_ed, tag) { await jitter(); world(this).add("finish", tag); }
+}
+class FxLatch extends CommonEvent {
+  async dispatch(_ed, tag, key) { await jitter(); world(this).add("dispatch", tag); await world(this).latch(String(key)).p; }
+  async finish(_ed, tag) { await jitter(); world(this).add("finish", tag); }
+}
+class FxSwitchOff extends CommonEvent {
+  async dispatch(ed, tag) { await jitter(); world(this).add("dispatch", tag); ed.dispatchSwitch = false; }
+  async finish(_ed, tag) { await jitter(); world(this).add("finish", tag); }
+}
+class FxFinishFail extends CommonEvent {
+  async dispatch(_ed, tag) { await jitter(); world(this).add("dispatch", tag); }
+  async finish(ed, tag, ...rest) {
+    await jitter();
+    enqueue(this.blackboard, ed, items(rest));
+    world(this).add("finish", tag);
+    throw new Error("FxFinishFail: finish error (expected)");
+  }
+}
+// Sim events quote synchronously: no delay in dispatch.
+class FxSim extends SimEvent {
+  dispatch(_ed, _tag, duration) { return duration; }
+  async finish(ed, tag, _d, ...rest) { await jitter(); world(this).add("finish", tag, ed.now); enqueue(this.blackboard, ed, items(rest)); }
+}
+class FxSimCancel extends SimEvent {
+  dispatch(_ed, _tag, duration) { return duration; }
+  async finish(ed, tag, _d, target) { await jitter(); world(this).add("finish", tag, ed.now); ed.cancel(target); }
+}
+class FxSimFinishFail extends SimEvent {
+  dispatch(_ed, _tag, duration) { return duration; }
+  async finish(ed, tag) {
+    await jitter();
+    world(this).add("finish", tag, ed.now);
+    throw new Error("FxSimFinishFail: finish error (expected)");
+  }
+}
+class FxRec extends RecordingEvent {
+  dispatch(_ed, _tag, duration) { return duration; }
+  async runOutcome(_ed, _tag, _duration, outcome, wake, actual) {
+    await jitter();
+    this.wake = wake;
+    if (actual !== undefined && actual !== null) this.actualDuration = actual;
+    return outcome;
   }
 }
 class FxRecPing extends RecordingEvent {
@@ -98,16 +146,15 @@ class FxRecPing extends RecordingEvent {
   async runOutcome() { await jitter(); return "PONG"; }
 }
 class FxRecFail extends RecordingEvent {
-  dispatch(_env, a) { return a[1]; }
+  dispatch(_ed, _tag, duration) { return duration; }
   async runOutcome() { await jitter(); throw new Error("FxRecFail: run_outcome error (expected)"); }
 }
 class FxRecWall extends RecordingEvent {
-  async runOutcome(_env, a) { await jitter(); this.wake = a[2]; return a[1]; }
+  async runOutcome(_ed, _tag, outcome, wake) { await jitter(); this.wake = wake; return outcome; }
 }
 class FxRecWallWait extends RecordingEvent {
-  constructor(w) { super(); this.w = w; }
-  async runOutcome(_env, a) {
-    this.w.add("dispatch", a[0]);
+  async runOutcome(_ed, tag) {
+    world(this).add("dispatch", tag);
     await this.waitPreempt();
     await jitter();
     return "STOPPED";
@@ -115,45 +162,53 @@ class FxRecWallWait extends RecordingEvent {
   onPreempt() { this.wake = false; return { note: "stopped" }; }
 }
 
-function registerFixtures(d, w) {
-  const traceD = (_env, a) => w.add("dispatch", a[0]);
-  const traceF = (_env, a) => w.add("finish", a[0]);
-  const nothing = () => {};
-  d.register("FxLog", fx(w, traceD, traceF));
-  d.register("FxThen", fx(w, traceD, (env, a) => { w.add("finish", a[0]); env.enqueue(...items(a.slice(1))); }));
-  d.register("FxId", fx(w, nothing, (env, a) => w.add("id", a[0], env.id)));
-  d.register("FxFail", fx(w, (_e, a) => { w.add("dispatch", a[0]); throw new Error("FxFail: dispatch error (expected)"); }, traceF));
-  d.register("FxLatch", fx(w, async (_e, a) => { w.add("dispatch", a[0]); await w.latch(String(a[1])).p; }, traceF));
-  d.register("FxSwitchOff", fx(w, (env, a) => { w.add("dispatch", a[0]); env.dispatcher.switch = false; }, traceF));
-  d.register("FxFinishFail", fx(w, traceD, (env, a) => {
-    env.enqueue(...items(a.slice(1)));
-    w.add("finish", a[0]);
-    throw new Error("FxFinishFail: finish error (expected)");
-  }));
-  d.register("FxSim", simFx(w, (env, a) => { w.add("finish", a[0], env.dispatcher.now); env.enqueue(...items(a.slice(2))); }));
-  d.register("FxSimCancel", simFx(w, (env, a) => { w.add("finish", a[0], env.dispatcher.now); env.dispatcher.cancel(a[2]); }));
-  d.register("FxSimFinishFail", simFx(w, (env, a) => {
-    w.add("finish", a[0], env.dispatcher.now);
-    throw new Error("FxSimFinishFail: finish error (expected)");
-  }));
-  const rd = RecordingEvent.deserialize;
-  d.register("FxRec", () => new FxRec(w), rd);
-  d.register("FxRecPing", () => new FxRecPing(), rd);
-  d.register("FxRecFail", () => new FxRecFail(), rd);
-  d.register("FxRecWall", () => new FxRecWall(), rd);
-  d.register("FxRecWallWait", () => new FxRecWallWait(w), rd);
+const FIXTURES = {
+  FxLog, FxThen, FxId, FxFail, FxLatch, FxSwitchOff, FxFinishFail, FxSim, FxSimCancel, FxSimFinishFail,
+  FxRec, FxRecPing, FxRecFail, FxRecWall, FxRecWallWait, CSWait, CSRelease,
+};
+
+function blackboard() {
+  const bb = { fx_world: new World() };
+  for (const [name, cls] of Object.entries(FIXTURES)) bb[name] = cls;
+  return bb;
 }
 
-function makeDispatcher(kind) {
-  const o = { logger: Loggers.discard };
-  switch (kind) {
-    case "queue": return new Dispatcher("fx", o);
-    case "cs": return new Dispatcher("fx", { ...o, cs: true });
-    case "sim": return new SimDispatcher("fx", o);
-    case "sim-recording": return new SimRecordingDispatcher("fx", o);
-    case "wall-recording": return new WallRecordingDispatcher("fx", o);
-    default: throw new Error(`unknown dispatch ${kind}`);
+// -- branches of trunk levels (fixtures.md#branches) ----------------------
+
+class QueueGateOnce extends BlackboardQueueCVED {
+  closedOnce = false;
+  priorCb(bb) {
+    if (!this.closedOnce) { this.closedOnce = true; return false; }
+    return super.priorCb(bb);
   }
+  postCb(bb) { bb.fx_world.add("post_cb"); }
+  afterDrain(bb, gateOpen) { bb.fx_world.add("after_drain", gateOpen); }
+}
+class QueueRouted extends BlackboardQueueCVED {
+  doDispatch(bb, item) {
+    if (item.length > 0 && item[0] === "FxAlias") item = ["FxLog", ...item.slice(1)];
+    return super.doDispatch(bb, item);
+  }
+}
+class CSTraced extends CSBQCVED {
+  priorCb(bb) { bb.fx_world.add("prior_cb"); return super.priorCb(bb); }
+}
+class SimStepped extends SimClockCSBQCVED {
+  stepWorld(from, to) { this.blackboard.fx_world.add("step", from, to); }
+}
+
+const DISPATCHES = {
+  "queue": BlackboardQueueCVED, "cs": CSBQCVED, "sim": SimClockCSBQCVED,
+  "sim-recording": SimClockRecordingDispatch, "wall-recording": WallClockRecordingDispatch,
+  "queue-gate-once": QueueGateOnce, "queue-routed": QueueRouted, "cs-traced": CSTraced, "sim-stepped": SimStepped,
+};
+
+function makeDispatch(kind, bb) {
+  const cls = DISPATCHES[kind];
+  if (!cls) throw new Error(`unknown dispatch ${kind}`);
+  const d = new cls(bb, "fx");
+  d.logger = Loggers.discard;
+  return d;
 }
 
 // -- expectations ---------------------------------------------------------
@@ -188,32 +243,65 @@ function checkRecords(records, exp) {
 
 // -- dispatch scenarios --------------------------------------------------
 
+async function settleOn(signature, queueLength) {
+  const deadline = Date.now() + 5000;
+  let last = "", stable = 0;
+  while (Date.now() < deadline) {
+    const sig = signature();
+    stable = sig === last ? stable + 1 : 0;
+    last = sig;
+    if (stable >= 15 && queueLength() === 0) return null;
+    await sleep(10);
+  }
+  return `did not settle: queue, trace, records, live, scheduled = ${last}`;
+}
+
+/** `core`: an EventDispatch with no queue; dispatch_direct calls its dispatch (trunk.md#eventdispatch). */
+async function runCore(sc) {
+  const bb = blackboard();
+  const w = bb.fx_world;
+  const ed = new EventDispatch(bb, "fx_dispatch");
+  ed.logger = Loggers.discard;
+  const signature = () => show([0, w.trace.length, 0, ed.liveEvents, 0]);
+  try {
+    for (const st of sc.steps) {
+      await jitter();
+      let err = null;
+      switch (st.op) {
+        case "dispatch_direct": {
+          const cls = bb[st.item[0]];
+          const [ctorArgs, dispatchArgs] = cls.deserialize(ed, bb, st.item.slice(1));
+          try { ed.dispatch(new cls(...ctorArgs), ...dispatchArgs); } catch { /* refused: the switch is off */ }
+          break;
+        }
+        case "settle": err = await settleOn(signature, () => 0); break;
+        case "switch": ed.dispatchSwitch = st.on; break;
+        case "expect": err = (st.trace && checkTrace(w.trace, st.trace)) || null; break;
+        default: err = `unknown op ${st.op} for core`;
+      }
+      if (err) return err;
+    }
+    return null;
+  } finally {
+    w.openAll();
+  }
+}
+
 async function runDispatch(sc) {
-  const w = new World();
-  const d = makeDispatcher(sc.dispatch);
-  registerFixtures(d, w);
+  if (sc.dispatch === "core") return runCore(sc);
+  const bb = blackboard();
+  const w = bb.fx_world;
+  const d = makeDispatch(sc.dispatch, bb);
   const records = () => d.recordings?.snapshot() ?? [];
   const signature = () => show([d.queueLength, w.trace.length, records().length, d.liveEvents, d.scheduledEvents ?? 0]);
-  async function settle() {
-    const deadline = Date.now() + 5000;
-    let last = "", stable = 0;
-    while (Date.now() < deadline) {
-      const sig = signature();
-      stable = sig === last ? stable + 1 : 0;
-      last = sig;
-      if (stable >= 15 && d.queueLength === 0) return null;
-      await sleep(10);
-    }
-    return `did not settle: queue, trace, records, live, scheduled = ${last}`;
-  }
   async function step(st) {
     await jitter();
     switch (st.op) {
-      case "inject": d.enqueue(...st.items); return null;
-      case "settle": return settle();
+      case "inject": d.enqueue(...st.items.map((i) => [...i])); return null;
+      case "settle": return settleOn(signature, () => d.queueLength);
       case "release_latch": w.latch(String(st.key)).open(); return null;
-      case "switch": d.switch = st.on; return null;
-      case "clear_cs_waits": d.clearCSWaits(st.key ?? undefined); return null;
+      case "switch": d.dispatchSwitch = st.on; return null;
+      case "clear_cs_waits": d.clearCsWaits(bb, st.key ?? undefined); return null;
       case "cancel": d.cancel(st.event_id); return null;
       case "expect":
         return (st.trace && checkTrace(w.trace, st.trace)) || (st.records && checkRecords(records(), st.records)) || null;
@@ -229,11 +317,11 @@ async function runDispatch(sc) {
     return null;
   } finally {
     w.openAll();
-    d.clearCSWaits();
+    d.clearCsWaits?.(bb);
     for (const id of d.runningRecordings ?? []) d.cancel(id);
     d.stop();
     const stopped = await Promise.race([d.join().then(() => true), sleep(2000).then(() => false)]);
-    if (!stopped) return "dispatcher did not stop"; // eslint-disable-line no-unsafe-finally
+    if (!stopped) return "dispatch did not stop"; // eslint-disable-line no-unsafe-finally
   }
 }
 
