@@ -1,8 +1,9 @@
 // Unit tests. Plain JavaScript over dist/, so the same file runs on
 // Node (node test/unit.mjs), Deno (deno run -A ...) and Bun (bun ...).
 import {
-  CompositeSemaphore, Deserializers, Dispatcher, Handoff, item, Loggers, MAX_EVENT_ID, RecordingEvent,
-  RightWaitingError, SimDispatcher, SimRecordingDispatcher, WallRecordingDispatcher,
+  BlackboardQueueCVED, CommonEvent, CompositeSemaphore, CSBQCVED, EventDispatch, Handoff, item, Loggers,
+  MAX_EVENT_ID, RecordingEvent, RightWaitingError, SimClockCSBQCVED, SimClockRecordingDispatch, SimEvent,
+  WallClockRecordingDispatch,
 } from "../dist/index.js";
 
 const tests = [];
@@ -21,112 +22,207 @@ async function until(cond, ms = 3000) {
   }
 }
 
+/** An event class tracing `d:<tag>` and `f:<tag>` into `log`. */
 function rec(log, { onDispatch, onFinish } = {}) {
-  return () => ({
-    async dispatch(env, a) { log.push(`d:${a[0]}`); await onDispatch?.(env, a); },
-    async finish(env, a) { log.push(`f:${a[0]}`); await onFinish?.(env, a); },
-  });
+  return class extends CommonEvent {
+    async dispatch(ed, tag, ...rest) { log.push(`d:${tag}`); await onDispatch?.(ed, this, tag, ...rest); }
+    async finish(ed, tag, ...rest) { log.push(`f:${tag}`); await onFinish?.(ed, this, tag, ...rest); }
+  };
 }
 
-async function withDispatcher(opts, body) {
-  const d = new Dispatcher("t", { logger: Loggers.discard, ...opts });
+async function withDispatch(cls, body, events = {}) {
+  const bb = { ...events };
+  const d = new cls(bb, "t");
+  d.logger = Loggers.discard;
   d.start();
-  try { await body(d); } finally {
+  try { await body(d, bb); } finally {
     Handoff.hook = null;
-    d.clearCSWaits();
+    d.clearCsWaits?.(bb);
     d.stop();
     await d.join();
   }
 }
+const withQueue = (events, body) => withDispatch(BlackboardQueueCVED, body, events);
+const withCS = (events, body) => withDispatch(CSBQCVED, body, events);
+
+// -- core --------------------------------------------------------------------
+
+test("EventDispatch: dispatch, then finish; ids come from a pool", async () => {
+  const log = [];
+  const bb = { A: rec(log) };
+  const ed = new EventDispatch(bb, "core");
+  ed.logger = Loggers.discard;
+  assert(bb.core === ed, "registers itself on the blackboard");
+  const ids = [];
+  for (const tag of [1, 2]) {
+    const id = ed.reserveEventId();
+    ids.push(id);
+    ed.dispatch(new bb.A(id, bb), tag);
+  }
+  await until(() => log.includes("f:2") && ed.liveEvents === 0);
+  eq(ids, [0, 1]);
+  eq(ed.reserveEventId(), 1, "released ids are reused");
+});
+
+test("EventDispatch: the switch refuses a dispatch", async () => {
+  const ed = new EventDispatch({}, "core");
+  ed.dispatchSwitch = false;
+  let refused = false;
+  try { ed.dispatch(new (rec([]))(0, {}), 1); } catch { refused = true; }
+  assert(refused);
+});
 
 // -- queue -------------------------------------------------------------
 
-test("finish enqueues the next event", () => withDispatcher({}, async (d) => {
+test("finish enqueues the next event", () => {
   const log = [];
-  d.register("A", rec(log, { onFinish: (env) => env.enqueue(item("B", 2)) }));
-  d.register("B", rec(log));
-  d.enqueue(item("A", 1));
-  await until(() => log.includes("f:2"));
-  eq(log, ["d:1", "f:1", "d:2", "f:2"]);
-}));
+  return withQueue({ A: rec(log, { onFinish: (ed) => ed.enqueue(item("B", 2)) }), B: rec(log) }, async (d) => {
+    d.enqueue(item("A", 1));
+    await until(() => log.includes("f:2"));
+    eq(log, ["d:1", "f:1", "d:2", "f:2"]);
+  });
+});
 
-test("dispatch never runs inside the drain", () => withDispatcher({}, async (d) => {
+test("a producer may push onto <name>_queue and notify <name>_cv", () => {
+  const log = [];
+  return withQueue({ A: rec(log) }, async (_d, bb) => {
+    bb.t_queue.push(item("A", 1));
+    bb.t_cv.notifyAll();
+    await until(() => log.includes("f:1"));
+    assert(bb.t_dispatch !== undefined && typeof bb.t_hb === "boolean");
+  });
+});
+
+test("dispatch never runs inside the drain", () => {
   // the whole batch is dispatched before any event's code runs, so an
   // event turning the switch off cannot drop the rest of its own batch
   const log = [];
-  d.register("Off", rec(log, { onDispatch: (env) => { env.dispatcher.switch = false; } }));
-  d.register("Ok", rec(log));
-  d.enqueue(item("Off", 1), item("Ok", 2));
-  await until(() => log.includes("f:2"));
-}));
+  const ev = { Off: rec(log, { onDispatch: (ed) => { ed.dispatchSwitch = false; } }), Ok: rec(log) };
+  return withQueue(ev, async (d) => {
+    d.enqueue(item("Off", 1), item("Ok", 2));
+    await until(() => log.includes("f:2"));
+  });
+});
 
-test("a dispatch error skips finish and releases the event", () => withDispatcher({}, async (d) => {
+test("a dispatch error skips finish and releases the event", () => {
   const log = [];
-  d.register("Bad", rec(log, { onDispatch: () => { throw new Error("boom"); } }));
-  d.register("Ok", rec(log));
-  d.enqueue(item("Bad", 1), item("Ok", 2));
-  await until(() => log.includes("f:2") && d.liveEvents === 0);
-  assert(!log.includes("f:1"));
-}));
+  const ev = { Bad: rec(log, { onDispatch: () => { throw new Error("boom"); } }), Ok: rec(log) };
+  return withQueue(ev, async (d) => {
+    d.enqueue(item("Bad", 1), item("Ok", 2));
+    await until(() => log.includes("f:2") && d.liveEvents === 0);
+    assert(!log.includes("f:1"));
+  });
+});
 
-test("a synchronous throw in dispatch is caught too", () => withDispatcher({}, async (d) => {
+test("a synchronous throw in dispatch is caught too", () => {
   const log = [];
-  d.register("Bad", () => ({ dispatch() { throw new Error("sync boom"); }, finish() { log.push("f"); } }));
-  d.register("Ok", rec(log));
-  d.enqueue(item("Bad", 1), item("Ok", 2));
-  await until(() => log.includes("f:2") && d.liveEvents === 0);
-  assert(!log.includes("f"));
-}));
+  class Bad extends CommonEvent { dispatch() { throw new Error("sync boom"); } finish() { log.push("f"); } }
+  return withQueue({ Bad, Ok: rec(log) }, async (d) => {
+    d.enqueue(item("Bad", 1), item("Ok", 2));
+    await until(() => log.includes("f:2") && d.liveEvents === 0);
+    assert(!log.includes("f"));
+  });
+});
 
-test("a finish error is logged and the dispatcher carries on", () => withDispatcher({}, async (d) => {
+test("a finish error is logged and the dispatch carries on", () => {
   const log = [];
-  d.register("Bad", rec(log, { onFinish: () => { throw new Error("boom"); } }));
-  d.register("Ok", rec(log));
-  d.enqueue(item("Bad", 1));
-  await until(() => d.liveEvents === 0 && log.includes("f:1"));
-  d.enqueue(item("Ok", 2));
-  await until(() => log.includes("f:2"));
-}));
+  return withQueue({ Bad: rec(log, { onFinish: () => { throw new Error("boom"); } }), Ok: rec(log) }, async (d) => {
+    d.enqueue(item("Bad", 1));
+    await until(() => d.liveEvents === 0 && log.includes("f:1"));
+    d.enqueue(item("Ok", 2));
+    await until(() => log.includes("f:2"));
+  });
+});
 
-test("unknown, empty and argument-less items are dropped", () => withDispatcher({}, async (d) => {
+test("unknown, empty and token-less items are dropped", () => {
   const log = [];
-  d.register("Ok", rec(log));
-  d.enqueue(item("Nope", 1), [], [42], item("Ok"), item("Ok", 3));
-  await until(() => log.includes("f:3"));
-  eq(log, ["d:3", "f:3"]);
-}));
+  return withQueue({ Ok: rec(log), notAnEvent: 7 }, async (d) => {
+    d.enqueue(item("Nope", 1), [], [42], item("notAnEvent", 2), item("Ok"), item("Ok", 3));
+    await until(() => log.includes("f:3"));
+    eq(log, ["d:3", "f:3"]);
+  });
+});
 
-test("the switch drops items while off", () => withDispatcher({}, async (d) => {
+test("the switch drops items while off", () => {
   const log = [];
-  d.register("Ok", rec(log));
-  d.switch = false;
-  d.enqueue(item("Ok", 1));
-  await sleep(50);
-  eq(log, []);
-  d.switch = true;
-  d.enqueue(item("Ok", 2));
-  await until(() => log.includes("f:2"));
-  assert(!log.includes("d:1"));
-}));
+  return withQueue({ Ok: rec(log) }, async (d) => {
+    d.dispatchSwitch = false;
+    d.enqueue(item("Ok", 1));
+    await sleep(50);
+    eq(log, []);
+    d.dispatchSwitch = true;
+    d.enqueue(item("Ok", 2));
+    await until(() => log.includes("f:2"));
+    assert(!log.includes("d:1"));
+  });
+});
 
-test("event ids wrap at 30000", () => withDispatcher({}, async (d) => {
+test("event ids wrap at 30000", () => {
   const ids = [];
-  d.register("Id", () => ({ dispatch() {}, finish(env) { ids.push(env.id); } }), Deserializers.anyArguments);
-  d.enqueueAll(Array.from({ length: MAX_EVENT_ID + 2 }, () => item("Id")));
-  await until(() => ids.length === MAX_EVENT_ID + 2, 20000);
-  eq(new Set(ids).size, MAX_EVENT_ID);
-  eq(ids.filter((i) => i < 2).length, 4);
-}));
-
-test("the dispatcher registers itself on the blackboard", () => withDispatcher({}, async (d) => {
-  assert(d.blackboard.get("t_dispatch") === d);
-}));
+  class Id extends CommonEvent { dispatch() {} finish() { ids.push(this.getId()); } }
+  return withQueue({ Id }, async (d) => {
+    d.enqueue(...Array.from({ length: MAX_EVENT_ID + 2 }, () => item("Id", 0)));
+    await until(() => ids.length === MAX_EVENT_ID + 2, 20000);
+    eq(new Set(ids).size, MAX_EVENT_ID);
+    eq(ids.filter((i) => i < 2).length, 4);
+  });
+});
 
 test("stop ends the loop", async () => {
-  const d = new Dispatcher("t", { logger: Loggers.discard });
+  const d = new BlackboardQueueCVED({}, "t");
   d.start();
   d.stop();
   await Promise.race([d.join(), sleep(1000).then(() => { throw new Error("did not stop"); })]);
+});
+
+test("run(blackboard) can be driven directly, ended by <name>_hb", async () => {
+  const log = [];
+  const bb = { A: rec(log) };
+  const d = new BlackboardQueueCVED(bb, "t");
+  const running = d.run(bb);
+  d.enqueue(item("A", 1));
+  await until(() => log.includes("f:1"));
+  bb.t_hb = false;
+  bb.t_cv.notifyAll();
+  await running;
+});
+
+// -- branches: hooks reach the outermost class -------------------------------
+
+test("a branch's hooks run: priorCb closes the gate, afterDrain sees the verdict", async () => {
+  const log = [], seen = [];
+  class Gated extends BlackboardQueueCVED {
+    n = 0;
+    priorCb(bb) { return ++this.n === 1 ? false : super.priorCb(bb); }
+    afterDrain(_bb, open) { seen.push(open); }
+  }
+  await withDispatch(Gated, async (d) => {
+    d.enqueue(item("A", 1)); // the first cycle is gated; the next drains
+    await until(() => log.includes("f:1"));
+    eq(seen.slice(0, 2), [false, true]);
+  }, { A: rec(log) });
+});
+
+test("a branch's doDispatch routes items", async () => {
+  const log = [];
+  class Routed extends BlackboardQueueCVED {
+    doDispatch(bb, it) { return super.doDispatch(bb, it[0] === "Alias" ? ["A", ...it.slice(1)] : it); }
+  }
+  await withDispatch(Routed, async (d) => {
+    d.enqueue(item("Alias", 1));
+    await until(() => log.includes("f:1"));
+  }, { A: rec(log) });
+});
+
+test("two dispatches share one blackboard and route to each other", async () => {
+  const log = [];
+  const bb = { A: rec(log, { onFinish: (_ed, ev) => ev.blackboard.two_dispatch.enqueue(item("B", 2)) }), B: rec(log) };
+  const one = new BlackboardQueueCVED(bb, "one"), two = new BlackboardQueueCVED(bb, "two");
+  one.start(); two.start();
+  one.enqueue(item("A", 1));
+  await until(() => log.includes("f:2"));
+  one.stop(); two.stop();
+  await one.join(); await two.join();
 });
 
 // -- composite semaphore ---------------------------------------------------
@@ -206,66 +302,76 @@ test("a waiting right cannot acquire twice", async () => {
 
 // -- CS gate under forced timing ---------------------------------------------
 
-test("the gate waits for a CSWait slow to reach its semaphore (7b)", () => withDispatcher({ cs: true }, async (d) => {
+test("the gate waits for a CSWait slow to reach its semaphore (7b)", () => {
   const log = [];
-  d.register("Ok", rec(log));
-  Handoff.hook = async (site) => { if (site === "semaphore.acquire") await sleep(150); };
-  d.enqueue(item("CSWait", "a", "w1", "Ok", 1), item("CSRelease", "a", 0, 0));
-  await until(() => log.includes("f:1"));
-}));
+  return withCS({ Ok: rec(log) }, async (d) => {
+    Handoff.hook = async (site) => { if (site === "semaphore.acquire") await sleep(150); };
+    d.enqueue(item("CSWait", "a", "w1", "Ok", 1), item("CSRelease", "a", 0, 0));
+    await until(() => log.includes("f:1"));
+  });
+});
 
-test("a late joiner keeps the registration (6)", () => withDispatcher({ cs: true }, async (d) => {
+test("a late joiner keeps the registration (6)", () => {
   const log = [];
-  d.register("Ok", rec(log));
-  let first = true;
-  Handoff.hook = async (site) => {
-    if (site === "cswait.cleanup" && first) { first = false; await sleep(300); }
-  };
-  d.enqueue(item("CSWait", "a", "w1", "Ok", 1));
-  await until(() => d.semaphore("a")?.waiting("w1") === true);
-  d.enqueue(item("CSRelease", "a", 0, 0)); // w1 released; its cleanup is slow
-  await until(() => d.semaphore("a")?.waiting("w1") === false);
-  d.enqueue(item("CSWait", "a", "w2", "Ok", 2)); // joins the same semaphore
-  await until(() => d.semaphore("a")?.waiting("w2") === true);
-  await until(() => log.includes("f:1")); // w1's cleanup has run
-  d.enqueue(item("CSRelease", "a", 0, 0));
-  await until(() => log.includes("f:2"));
-}));
+  return withCS({ Ok: rec(log) }, async (d) => {
+    let first = true;
+    Handoff.hook = async (site) => {
+      if (site === "cswait.cleanup" && first) { first = false; await sleep(300); }
+    };
+    d.enqueue(item("CSWait", "a", "w1", "Ok", 1));
+    await until(() => d.semaphore("a")?.waiting("w1") === true);
+    d.enqueue(item("CSRelease", "a", 0, 0)); // w1 released; its cleanup is slow
+    await until(() => d.semaphore("a")?.waiting("w1") === false);
+    d.enqueue(item("CSWait", "a", "w2", "Ok", 2)); // joins the same semaphore
+    await until(() => d.semaphore("a")?.waiting("w2") === true);
+    await until(() => log.includes("f:1")); // w1's cleanup has run
+    d.enqueue(item("CSRelease", "a", 0, 0));
+    await until(() => log.includes("f:2"));
+  });
+});
 
-test("gate signals are not lost (7a)", () => withDispatcher({ cs: true }, async (d) => {
+test("gate signals are not lost (7a)", () => {
   const log = [];
-  d.register("Ok", rec(log));
-  Handoff.hook = async (site) => { if (site === "gate.wait") await sleep(50); };
-  for (let i = 0; i < 20; i++) d.enqueue(item("CSWait", `k${i}`, `w${i}`, "Ok", i));
-  await until(() => d.liveEvents === 20);
-  for (let i = 0; i < 20; i++) d.enqueue(item("CSRelease", `k${i}`, 0, 0));
-  await until(() => Array.from({ length: 20 }, (_, i) => log.includes(`f:${i}`)).every(Boolean));
-}));
+  return withCS({ Ok: rec(log) }, async (d) => {
+    Handoff.hook = async (site) => { if (site === "gate.wait") await sleep(50); };
+    for (let i = 0; i < 20; i++) d.enqueue(item("CSWait", `k${i}`, `w${i}`, "Ok", i));
+    await until(() => d.liveEvents === 20);
+    for (let i = 0; i < 20; i++) d.enqueue(item("CSRelease", `k${i}`, 0, 0));
+    await until(() => Array.from({ length: 20 }, (_, i) => log.includes(`f:${i}`)).every(Boolean));
+  });
+});
 
-test("clear releases waits without their pending items", () => withDispatcher({ cs: true }, async (d) => {
+test("clear releases waits without their pending items", () => {
   const log = [];
-  d.register("Ok", rec(log));
-  d.enqueue(item("CSWait", "a", "w1", "Ok", 1));
-  await until(() => d.semaphore("a")?.waiting("w1") === true);
-  d.clearCSWaits();
-  await until(() => d.liveEvents === 0 && d.semaphore("a") === undefined);
-  await sleep(30);
-  eq(log, []);
+  return withCS({ Ok: rec(log) }, async (d, bb) => {
+    d.enqueue(item("CSWait", "a", "w1", "Ok", 1));
+    await until(() => d.semaphore("a")?.waiting("w1") === true);
+    d.clearCsWaits(bb);
+    await until(() => d.liveEvents === 0 && d.semaphore("a") === undefined);
+    await sleep(30);
+    eq(log, []);
+  });
+});
+
+test("the CS state lives on the blackboard's volatile key", () => withCS({}, async (_d, bb) => {
+  assert(bb.volatile !== undefined && bb.CSWait !== undefined && bb.CSRelease !== undefined);
 }));
 
 // -- sim ---------------------------------------------------------------------
 
 function simFx(log) {
-  return () => ({
-    dispatch(_env, a) { return a[1]; },
-    finish(env, a) { log.push([a[0], env.dispatcher.now]); env.enqueue(...a.slice(2)); },
-  });
+  return class extends SimEvent {
+    dispatch(_ed, _tag, duration) { return duration; }
+    finish(ed, tag, _duration, ...next) { log.push([tag, ed.now]); ed.enqueue(...next); }
+  };
 }
 
-async function withSim(opts, body) {
-  const d = new (opts.recording ? SimRecordingDispatcher : SimDispatcher)("s", { logger: Loggers.discard, ...opts });
+async function withSim(cls, events, body) {
+  const bb = { ...events };
+  const d = new cls(bb, "s");
+  d.logger = Loggers.discard;
   d.start();
-  try { await body(d); } finally { d.stop(); await d.join(); }
+  try { await body(d, bb); } finally { Handoff.hook = null; d.stop(); await d.join(); }
 }
 
 const quiet = (d) => until(() => d.queueLength === 0 && d.scheduledEvents === 0 && d.liveEvents === 0);
@@ -274,12 +380,10 @@ test("a sim run is deterministic, whatever the timing", async () => {
   const runs = [];
   for (let k = 0; k < 3; k++) {
     const log = [];
-    await withSim({}, async (d) => {
-      d.register("S", simFx(log));
+    await withSim(SimClockCSBQCVED, { S: simFx(log) }, async (d) => {
       if (k > 0) Handoff.hook = async () => { if (Math.random() < 0.3) await sleep(1); };
       d.enqueue(item("S", "a", 3, ["S", "c", 1]), item("S", "b", 2, ["S", "d", 2]), item("S", "e", 4));
       await quiet(d);
-      Handoff.hook = null;
     });
     runs.push(log);
   }
@@ -287,71 +391,74 @@ test("a sim run is deterministic, whatever the timing", async () => {
   eq(runs[1], runs[0]); eq(runs[2], runs[0]);
 });
 
-test("sim: a CSRelease in the CSWait's batch waits for it (the gate verdict)", () => withSim({}, async (d) => {
+test("sim: a CSRelease in the CSWait's batch waits for it (the gate verdict)", () => {
   const log = [];
-  d.register("S", simFx(log));
-  Handoff.hook = async (site) => { if (site === "semaphore.acquire") await sleep(100); };
-  d.enqueue(item("CSWait", "k", "r1", "S", "x", 1), item("CSRelease", "k", 0, 0));
-  await until(() => log.length === 1);
-  Handoff.hook = null;
-  eq(log, [["x", 1]]);
-}));
+  return withSim(SimClockCSBQCVED, { S: simFx(log) }, async (d) => {
+    Handoff.hook = async (site) => { if (site === "semaphore.acquire") await sleep(100); };
+    d.enqueue(item("CSWait", "k", "r1", "S", "x", 1), item("CSRelease", "k", 0, 0));
+    await until(() => log.length === 1);
+    eq(log, [["x", 1]]);
+  });
+});
 
-test("a promise is not a quote", () => withSim({}, async (d) => {
+test("a quote that is not a duration is refused", () => {
   const log = [];
-  d.register("Async", () => ({ async dispatch() { return 1; }, finish() { log.push("finished"); } }));
-  d.register("S", simFx(log));
-  d.enqueue(item("Async", 1), item("S", "b", 1));
-  await quiet(d);
-  eq(log, [["b", 1]]);
-}));
+  class NoQuote extends SimEvent { dispatch() { return "soon"; } finish() { log.push("finished"); } }
+  return withSim(SimClockCSBQCVED, { NoQuote, S: simFx(log) }, async (d) => {
+    d.enqueue(item("NoQuote", 1), item("S", "b", 1));
+    await quiet(d);
+    eq(log, [["b", 1]]);
+  });
+});
 
-test("a stale cancel never hits a later event with the same id", () => withSim({}, async (d) => {
+test("a stale cancel never hits a later event with the same id", () => {
   const log = [];
-  d.register("S", simFx(log));
-  d.enqueue(item("S", "a", 1));
-  await quiet(d);
-  eq(d.cancel(0), false); // already fired
-  eq(d.cancel(12345), false); // never used
-  d.enqueue(item("S", "b", 1));
-  await quiet(d);
-  eq(log, [["a", 1], ["b", 2]]);
-}));
+  return withSim(SimClockCSBQCVED, { S: simFx(log) }, async (d) => {
+    d.enqueue(item("S", "a", 1));
+    await quiet(d);
+    eq(d.cancel(0), false); // already fired
+    eq(d.cancel(12345), false); // never used
+    d.enqueue(item("S", "b", 1));
+    await quiet(d);
+    eq(log, [["a", 1], ["b", 2]]);
+  });
+});
 
 test("stepWorld sees each interval, and an engine is attached", async () => {
   const steps = [];
-  const d = new SimDispatcher("s", { logger: Loggers.discard, stepWorld: (from, to) => { steps.push([from, to]); } });
-  assert(d.engineAttached);
-  assert(!new SimDispatcher("p").engineAttached);
+  class Engine extends SimClockCSBQCVED { stepWorld(from, to) { steps.push([from, to]); } }
+  assert(!new SimClockCSBQCVED({}, "p").engineAttached);
   const log = [];
-  d.register("S", simFx(log));
-  d.start();
-  d.enqueue(item("S", "a", 2, ["S", "b", 3]));
-  await quiet(d);
-  d.stop(); await d.join();
+  await withSim(Engine, { S: simFx(log) }, async (d) => {
+    assert(d.engineAttached);
+    d.enqueue(item("S", "a", 2, ["S", "b", 3]));
+    await quiet(d);
+  });
   eq(steps, [[0, 2], [2, 5]]);
 });
 
-test("a long sim run yields to the host", () => withSim({}, async (d) => {
+test("a long sim run yields to the host", () => {
   let n = 0;
-  d.register("Loop", () => ({ dispatch() { return 1; }, finish(env) { if (++n < 2000) env.enqueue(item("Loop", 1)); } }));
-  let ticks = 0;
-  const timer = setInterval(() => ticks++, 0);
-  d.enqueue(item("Loop", 1));
-  await until(() => n === 2000, 10000);
-  clearInterval(timer);
-  assert(ticks > 0, "timers never ran during the run");
-}));
+  class Loop extends SimEvent { dispatch() { return 1; } finish(ed) { if (++n < 2000) ed.enqueue(item("Loop", 1)); } }
+  return withSim(SimClockCSBQCVED, { Loop }, async (d) => {
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 0);
+    d.enqueue(item("Loop", 1));
+    await until(() => n === 2000, 10000);
+    clearInterval(timer);
+    assert(ticks > 0, "timers never ran during the run");
+  });
+});
 
 // -- recording ---------------------------------------------------------------
 
 class Quick extends RecordingEvent {
-  dispatch(_env, a) { return a[0]; }
-  runOutcome(_env, a) { if (a.length > 1) this.actualDuration = a[1]; return "DONE"; }
+  dispatch(_ed, duration) { return duration; }
+  runOutcome(_ed, _duration, actual) { if (actual !== undefined) this.actualDuration = actual; return "DONE"; }
 }
 
-test("take waits for a record, then drains everything", () => withSim({ recording: true }, async (d) => {
-  d.register("Q", () => new Quick(), RecordingEvent.deserialize);
+test("take waits for a record, then drains everything", () => withSim(SimClockRecordingDispatch, { Q: Quick }, async (d, bb) => {
+  assert(bb.recordings === d.recordings, "the log is on the blackboard");
   const taken = d.recordings.take();
   d.enqueue(item("Q", 1), item("Q", 2));
   const first = await taken;
@@ -360,14 +467,15 @@ test("take waits for a record, then drains everything", () => withSim({ recordin
   const rest = d.recordings.pending > 0 ? await d.recordings.take() : [];
   eq(first.length + rest.length, 2);
   eq(d.recordings.pending, 0);
+  eq(first[0].event, "Quick");
 }));
 
 test("settling is refused with an engine attached", async () => {
   const errors = [];
-  const d = new SimRecordingDispatcher("s", {
-    stepWorld: () => {}, logger: (level, msg) => { if (level === "error") errors.push(msg); },
-  });
-  d.register("Q", () => new Quick(), RecordingEvent.deserialize);
+  class Engine extends SimClockRecordingDispatch { stepWorld() {} }
+  const bb = { Q: Quick };
+  const d = new Engine(bb, "s");
+  d.logger = (level, msg) => { if (level === "error") errors.push(msg); };
   d.start();
   d.enqueue(item("Q", 4, 1));
   await quiet(d);
@@ -377,58 +485,55 @@ test("settling is refused with an engine attached", async () => {
   eq(d.recordings.snapshot()[0].actual_duration, 1);
 });
 
-test("settling moves the clock back to started_at + actual_duration", () => withSim({ recording: true }, async (d) => {
+test("settling moves the clock back to started_at + actual_duration", () => {
   const log = [];
-  d.register("Q", () => new Quick(), RecordingEvent.deserialize);
-  d.register("S", simFx(log));
-  d.enqueue(item("Q", 4, 1));
-  await quiet(d);
-  eq(d.recordings.snapshot()[0].t, 4);
-  eq(d.now, 1);
-  d.enqueue(item("S", "next", 1)); // quoted at the settled clock
-  await quiet(d);
-  eq(log, [["next", 2]]);
-}));
-
-test("a recording event on a plain dispatcher runs its outcome", () => withDispatcher({}, async (d) => {
-  const seen = [];
-  class Plain extends RecordingEvent { runOutcome(_e, a) { seen.push(a.length); return "X"; } }
-  d.register("P", () => new Plain(), RecordingEvent.deserialize);
-  d.enqueue(item("P"));
-  await until(() => seen.length === 1);
-}));
-
-test("wall clock: a cancel after the event returned writes no PREEMPTED record", async () => {
-  const d = new WallRecordingDispatcher("w", { logger: Loggers.discard });
-  class Fast extends RecordingEvent { runOutcome() { return "OK"; } }
-  d.register("F", () => new Fast(), RecordingEvent.deserialize);
-  d.start();
-  d.enqueue(item("F"));
-  await until(() => d.recordings.pending === 1);
-  eq(d.cancel(0), false);
-  const [r] = d.recordings.snapshot();
-  eq(r.outcome, "OK");
-  assert(r.t >= r.started_at);
-  d.stop(); await d.join();
+  return withSim(SimClockRecordingDispatch, { Q: Quick, S: simFx(log) }, async (d) => {
+    d.enqueue(item("Q", 4, 1));
+    await quiet(d);
+    eq(d.recordings.snapshot()[0].t, 4);
+    eq(d.now, 1);
+    d.enqueue(item("S", "next", 1)); // quoted at the settled clock
+    await quiet(d);
+    eq(log, [["next", 2]]);
+  });
 });
 
-test("wall clock: the preempt signal aborts", async () => {
-  const d = new WallRecordingDispatcher("w", { logger: Loggers.discard });
+test("a recording event on a plain dispatch runs its outcome", () => {
+  const seen = [];
+  class Plain extends RecordingEvent { runOutcome(_e, ...a) { seen.push(a.length); return "X"; } }
+  return withQueue({ P: Plain }, async (d) => {
+    d.enqueue(item("P"));
+    await until(() => seen.length === 1);
+  });
+});
+
+test("wall clock: a cancel after the event returned writes no PREEMPTED record", () => {
+  class Fast extends RecordingEvent { runOutcome() { return "OK"; } }
+  return withSim(WallClockRecordingDispatch, { F: Fast }, async (d) => {
+    d.enqueue(item("F"));
+    await until(() => d.recordings.pending === 1);
+    eq(d.cancel(0), false);
+    const [r] = d.recordings.snapshot();
+    eq(r.outcome, "OK");
+    assert(r.t >= r.started_at);
+  });
+});
+
+test("wall clock: the preempt signal aborts", () => {
   class Slow extends RecordingEvent {
     async runOutcome() {
       await new Promise((r) => this.preemptSignal.addEventListener("abort", r, { once: true }));
       return this.preemptRequested() ? "STOPPED" : "?";
     }
   }
-  d.register("S", () => new Slow(), RecordingEvent.deserialize);
-  d.start();
-  d.enqueue(item("S"));
-  await until(() => d.runningRecordings.length === 1);
-  eq(d.cancel(0), true);
-  await until(() => d.recordings.pending === 1);
-  const [r] = d.recordings.snapshot();
-  eq([r.outcome, r.partial_outcome], ["PREEMPTED", "STOPPED"]);
-  d.stop(); await d.join();
+  return withSim(WallClockRecordingDispatch, { S: Slow }, async (d) => {
+    d.enqueue(item("S"));
+    await until(() => d.runningRecordings.length === 1);
+    eq(d.cancel(0), true);
+    await until(() => d.recordings.pending === 1);
+    const [r] = d.recordings.snapshot();
+    eq([r.outcome, r.partial_outcome], ["PREEMPTED", "STOPPED"]);
+  });
 });
 
 // -- the README example ------------------------------------------------------
@@ -437,15 +542,18 @@ test("README example", async () => {
   const out = [];
   let done;
   const finished = new Promise((r) => (done = r));
-  const d = new Dispatcher("main", { cs: true });
-  d.register("Greet", () => ({
-    dispatch(_env, [who]) { out.push(`hello, ${who}`); },
-    finish(env, [who]) { env.enqueue(item("Bye", who)); },
-  }));
-  d.register("Bye", () => ({
-    dispatch() {},
-    finish(_env, [who]) { out.push(`bye, ${who}`); done(); },
-  }));
+
+  class Greet extends CommonEvent {
+    dispatch(_ed, who) { out.push(`hello, ${who}`); }
+    finish(ed, who) { ed.enqueue(item("Bye", who)); }
+  }
+  class Bye extends CommonEvent {
+    dispatch() {}
+    finish(_ed, who) { out.push(`bye, ${who}`); done(); }
+  }
+
+  const blackboard = { Greet, Bye }; // the blackboard is the registry
+  const d = new CSBQCVED(blackboard, "main");
   d.start();
   // waits for a round of "a" and "b", then runs Greet
   d.enqueue(item("CSWait", "a,b", "main", "Greet", "world"));

@@ -1,6 +1,6 @@
-import { type DispatcherOptions, Dispatcher } from "./dispatcher.js";
-import { Deferred, Deserializers, type Env, type Event, Handoff } from "./event.js";
-import { type Scheduled, SimDispatcher, type SimDispatcherOptions } from "./sim.js";
+import { type Blackboard, Event, type EventDispatch, eventNameOf, Handoff } from "./core.js";
+import { CSBQCVED } from "./cs.js";
+import { ClockedEvent, SimClockCSBQCVED } from "./sim.js";
 
 /** The blackboard key of the recordings field (spec recording.md#blackboard-keys). */
 export const RECORDINGS_KEY = "recordings";
@@ -12,37 +12,38 @@ export interface Record {
   event_id: number;
   event: string;
   args: unknown[];
-  started_at: number;
+  started_at: number | null;
   t: number;
   wake: boolean;
   outcome: unknown;
   duration?: number;
   actual_duration?: number;
-  elapsed?: number;
+  elapsed?: number | null;
   progress?: number;
   notes?: { [key: string]: unknown };
   partial_outcome?: unknown;
 }
 
-/**
- * The recordings field: a buffer with exactly one consumer (spec
- * recording.md#the-recordings-field).
- */
+/** The recordings field: a buffer with exactly one consumer. */
 export class RecordingLog {
   private records: Record[] = [];
-  private arrived = new Deferred<void>();
+  private arrived: (() => void)[] = [];
 
-  /** @internal */
   append(r: Record): void {
     this.records.push(r);
     const a = this.arrived;
-    this.arrived = new Deferred<void>();
-    a.resolve();
+    this.arrived = [];
+    for (const f of a) f();
   }
 
-  /** Resolves once at least one record is buffered, with everything buffered, in order; removes them. */
-  async take(): Promise<Record[]> {
-    while (this.records.length === 0) await this.arrived.promise;
+  /** Resolves once a record is buffered (or after `timeoutMs`), with everything buffered; removes them. */
+  async take(timeoutMs?: number): Promise<Record[]> {
+    if (this.records.length === 0) {
+      await new Promise<void>((r) => {
+        this.arrived.push(r);
+        if (timeoutMs !== undefined) setTimeout(r, timeoutMs);
+      });
+    }
     const out = this.records;
     this.records = [];
     return out;
@@ -53,63 +54,66 @@ export class RecordingLog {
     return this.records.length;
   }
 
-  /** A copy of everything buffered; does not consume. For tests and diagnostics. */
+  /** A copy of everything buffered; does not consume. */
   snapshot(): Record[] {
     return [...this.records];
   }
 }
 
 /**
- * An event that opts in to recording (spec recording.md#recording-protocol).
- * Subclasses implement `runOutcome`, and `dispatch` (the quote) to run
- * on the sim clock; never `finish`. Register them with
- * `RecordingEvent.deserialize`, which accepts zero arguments.
+ * An event that opts in to recording (spec recording.md): subclasses
+ * override `dispatch` (the quote, on the sim clock) and `runOutcome`, and
+ * optionally `onPreempt`; never `finish`.
  */
-export abstract class RecordingEvent implements Event {
-  /** The recording deserialize: any arguments, including none. */
-  static readonly deserialize = Deserializers.anyArguments;
-
-  /** Whether this record requests the consumer's attention; the event's own decision. */
+export abstract class RecordingEvent extends ClockedEvent {
+  /** Whether this record requests the consumer's attention. */
   wake = true;
-  /** Set by runOutcome when the outcome took less than the quote. */
-  actualDuration: number | undefined = undefined;
-
+  /** Set when the outcome consumed less than quoted (sim clock settling). */
+  actualDuration: number | null = null;
+  /** @internal */ outcome: unknown = undefined;
   private readonly preempt = new AbortController();
 
-  /** Scheduling only: keep the arguments, return a quote. Required on the sim clock; ignored on the wall clock. */
-  dispatch(_env: Env, _args: unknown[]): number | undefined {
+  /** The recording deserialize: zero tokens are allowed. */
+  static override deserialize(ed: EventDispatch, blackboard: Blackboard, tokens: unknown[]): [unknown[], unknown[]] {
+    return [[ed.reserveEventId(), blackboard], tokens];
+  }
+
+  /** Keeps the arguments and returns a duration quote; the default quotes nothing (wall clock only). */
+  dispatch(_ed: EventDispatch, ..._args: any[]): unknown {
     return undefined;
   }
 
-  /** The work: produce and apply the outcome, and return it. */
-  abstract runOutcome(env: Env, args: unknown[]): unknown;
+  /** The work: produces and applies the outcome, and returns it. */
+  abstract runOutcome(ed: EventDispatch, ...args: any[]): unknown;
 
-  /** Called when the event is preempted; may set wake and return notes. Must not change world state. */
-  onPreempt(_env: Env): { [key: string]: unknown } | undefined | void {
+  /** Called when preempted; may set `wake`; may return notes. Must not change world state. */
+  onPreempt(_ed: EventDispatch): { [key: string]: unknown } | undefined | void {
     return undefined;
   }
 
-  /** On a dispatch that does not record: runs the outcome, records nothing. */
-  async finish(env: Env, args: unknown[]): Promise<void> {
-    await this.runOutcome(env, args);
+  /** Only reached on a dispatch that does not record: runs the outcome. */
+  finish(ed: EventDispatch, ...args: any[]): unknown {
+    return this.runOutcome(ed, ...args);
   }
 
-  // -- wall-clock cooperation ----------------------------------------
+  /** True once the dispatch has asked this event to stop. */
+  preemptRequested(): boolean {
+    return this.preempt.signal.aborted;
+  }
 
   /** Aborted once the dispatch asks this event to stop. */
   get preemptSignal(): AbortSignal {
     return this.preempt.signal;
   }
 
-  preemptRequested(): boolean {
-    return this.preempt.signal.aborted;
-  }
-
-  /** Resolves once a preempt is requested. */
-  waitPreempt(): Promise<void> {
+  /** Resolves true once a preempt is requested, or false after `timeoutMs`. */
+  waitPreempt(timeoutMs?: number): Promise<boolean> {
     const s = this.preempt.signal;
-    if (s.aborted) return Promise.resolve();
-    return new Promise((r) => s.addEventListener("abort", () => r(), { once: true }));
+    if (s.aborted) return Promise.resolve(true);
+    return new Promise((r) => {
+      s.addEventListener("abort", () => r(true), { once: true });
+      if (timeoutMs !== undefined) setTimeout(() => r(s.aborted), timeoutMs);
+    });
   }
 
   /** @internal */
@@ -118,165 +122,203 @@ export abstract class RecordingEvent implements Event {
   }
 }
 
-/** Builds a record. */
-function record(
-  env: Env, ev: RecordingEvent, args: unknown[], startedAt: number, t: number,
-  outcome: unknown, fields: Partial<Record>,
-): Record {
-  const r: Record = {
-    event_id: env.id, event: env.name, args: [...args], started_at: startedAt, t, wake: Boolean(ev.wake), outcome,
-  };
-  if (ev.actualDuration !== undefined) r.actual_duration = ev.actualDuration;
-  return Object.assign(r, fields);
-}
+type CSBQCVEDClass = abstract new (...args: any[]) => CSBQCVED;
 
-/** on_preempt's notes, then the elapsed (and progress) fields. */
-function preemptFields(env: Env, ev: RecordingEvent, elapsed: number, duration?: number): Partial<Record> {
-  const f: Partial<Record> = {};
-  const notes = ev.onPreempt(env);
-  if (notes && typeof notes === "object" && Object.keys(notes).length > 0) f.notes = notes;
-  f.elapsed = elapsed;
-  if (duration !== undefined && duration > 0) f.progress = elapsed / duration;
-  return f;
-}
+/**
+ * The reference's `RecordingMixin`: writes a record when a recording
+ * event completes, on any clock. The clock supplies `outcomeOf`,
+ * `clockFields`, `wasPreempted` and `settle`.
+ */
+export function RecordingMixin<TBase extends CSBQCVEDClass>(Base: TBase) {
+  abstract class Recording extends Base {
+    override registerBlackboardAssets(blackboard: Blackboard, name: string): void {
+      super.registerBlackboardAssets(blackboard, name);
+      if (!(blackboard[RECORDINGS_KEY] instanceof RecordingLog)) blackboard[RECORDINGS_KEY] = new RecordingLog();
+    }
 
-function registerLog(d: Dispatcher): RecordingLog {
-  let log = d.blackboard.get<RecordingLog>(RECORDINGS_KEY);
-  if (!(log instanceof RecordingLog)) {
-    log = new RecordingLog();
-    d.blackboard.set(RECORDINGS_KEY, log);
+    get recordings(): RecordingLog {
+      return this.blackboard![RECORDINGS_KEY];
+    }
+
+    abstract clockNow(): number;
+
+    record(event: RecordingEvent, args: unknown[], outcome: unknown, fields: Partial<Record> = {}): Record {
+      const r: Record = {
+        event_id: event.getId(),
+        event: eventNameOf(event),
+        args: [...args],
+        started_at: event.startedAt,
+        t: this.clockNow(),
+        ...this.clockFields(event),
+        wake: Boolean(event.wake),
+        outcome,
+      };
+      if (event.actualDuration !== null) r.actual_duration = event.actualDuration;
+      Object.assign(r, fields);
+      this.recordings.append(r);
+      return r;
+    }
+
+    recordPreempted(event: RecordingEvent, args: unknown[], fields: Partial<Record> = {}): Record {
+      const f: Partial<Record> = {};
+      const notes = event.onPreempt(this);
+      if (notes && typeof notes === "object" && Object.keys(notes).length > 0) f.notes = notes;
+      f.elapsed = event.startedAt === null ? null : this.clockNow() - event.startedAt;
+      if (event.quotedDuration && f.elapsed !== null && f.elapsed !== undefined) {
+        f.progress = f.elapsed / event.quotedDuration;
+      }
+      return this.record(event, args, PREEMPTED, { ...f, ...fields });
+    }
+
+    override async dispatchFinish(event: Event, ...args: unknown[]): Promise<void> {
+      if (!(event instanceof RecordingEvent)) return super.dispatchFinish(event, ...args);
+      const id = event.getId();
+      try {
+        if (event.dispatchFailed) {
+          this.wasPreempted(event); // forget it as live
+          return;
+        }
+        let outcome: unknown;
+        try {
+          outcome = await this.outcomeOf(event, ...args);
+        } catch (e) {
+          this.logException("run_outcome", event, e);
+          this.wasPreempted(event);
+          return;
+        }
+        if (this.wasPreempted(event)) {
+          this.recordPreempted(event, args, { partial_outcome: outcome });
+        } else {
+          this.record(event, args, outcome);
+          this.settle(event);
+        }
+      } finally {
+        this.threadRegistry.delete(id);
+        this.releaseEventId(id);
+      }
+    }
+
+    // -- hooks (per clock) --
+    abstract outcomeOf(event: RecordingEvent, ...args: unknown[]): unknown;
+    clockFields(_event: RecordingEvent): Partial<Record> {
+      return {};
+    }
+    wasPreempted(_event: RecordingEvent): boolean {
+      return false;
+    }
+    settle(_event: RecordingEvent): void {}
   }
-  return log;
+  return Recording;
 }
 
 /**
- * Recording on the sim clock (spec recording.md). A recording event's
- * runOutcome runs at completion time; its record carries the quote.
+ * Recording on the sim clock: the reference's
+ * `SimClockRecordingDispatch(blackboard, name)`. A recording event's
+ * `runOutcome` runs at completion time; its record carries the quote.
  */
-export class SimRecordingDispatcher extends SimDispatcher {
-  readonly recordings: RecordingLog;
-
-  constructor(name: string, options: SimDispatcherOptions = {}) {
-    super(name, options);
-    this.recordings = registerLog(this);
+export class SimClockRecordingDispatch extends RecordingMixin(SimClockCSBQCVED) {
+  clockNow(): number {
+    return this.now;
   }
 
-  protected override async complete(s: Scheduled): Promise<void> {
-    const ev = s.event;
-    if (!(ev instanceof RecordingEvent)) return super.complete(s);
-    let outcome: unknown;
-    try {
-      outcome = await ev.runOutcome(s.env, s.args);
-    } catch (e) {
-      this.logger("error", `${this.name}: ${s.env.name}@${s.env.id} run_outcome failed`, e);
-      return; // no record; the event is released
-    }
-    this.recordings.append(record(s.env, ev, s.args, s.startedAt, this.now, outcome, { duration: s.duration }));
-    this.settle(s, ev);
+  outcomeOf(event: RecordingEvent, ...args: unknown[]): unknown {
+    return event.runOutcome(this, ...args);
+  }
+
+  override clockFields(event: RecordingEvent): Partial<Record> {
+    return { duration: event.quotedDuration ?? 0 };
   }
 
   /** Settles the clock back to started_at + actual_duration (spec recording.md#settling). */
-  private settle(s: Scheduled, ev: RecordingEvent): void {
-    if (ev.actualDuration === undefined) return;
-    const settled = s.startedAt + ev.actualDuration;
+  override settle(event: RecordingEvent): void {
+    if (event.actualDuration === null || event.startedAt === null) return;
+    const settled = event.startedAt + event.actualDuration;
     if (settled >= this.now) return; // at or beyond the quote: recorded, never settled
     if (this.engineAttached) {
-      this.logger("error", `${this.name}: cannot settle the clock for ${s.env.name}@${s.env.id} back from `
-        + `${this.now} to ${settled}: an engine is attached, and has already stepped to the quote`,
-        new Error("settle with an engine attached"));
+      this.logger(
+        "error",
+        `${this.edId}: cannot settle the clock for ${eventNameOf(event)}@${event.getId()} back from ${this.now} ` +
+          `to ${settled}: stepWorld() steps an engine, which has already stepped to the quote`,
+      );
       return;
     }
-    const next = this.nextAt();
-    if (next !== null && next < settled) return;
+    const next = this.timeToNext();
+    if (next !== null && this.now + next < settled) return;
     this.now = settled;
   }
 
   /** A cancelled recording event's PREEMPTED record is written now. */
-  protected override cancelled(s: Scheduled): void {
-    const ev = s.event;
-    if (!(ev instanceof RecordingEvent)) return;
-    const elapsed = this.now - s.startedAt;
-    this.recordings.append(record(s.env, ev, s.args, s.startedAt, this.now, PREEMPTED,
-      { duration: s.duration, ...preemptFields(s.env, ev, elapsed, s.duration) }));
+  override cancel(eventId: number): boolean {
+    const e = this.takePending(eventId);
+    if (!e) return false;
+    if (e.event instanceof RecordingEvent) this.recordPreempted(e.event, e.args);
+    return true;
   }
-}
-
-/** A monotonic clock in seconds (web standard `performance.now`). */
-function monotonicSeconds(): number {
-  return performance.now() / 1000;
 }
 
 /**
- * Recording on the wall clock (spec recording.md#wall-clock): a CS
- * queue dispatch whose `now` is monotonic seconds. A recording event's
- * dispatch runs inline (its quote is ignored), then runOutcome runs in
- * its own task; the record is written when it returns.
+ * Recording on the wall clock: the reference's
+ * `WallClockRecordingDispatch(blackboard, name)`. A recording event's
+ * `dispatch` runs inline (its quote is ignored), then `runOutcome` runs in
+ * its own task; the record is written when it returns. `now` is monotonic
+ * seconds.
  */
-export class WallRecordingDispatcher extends Dispatcher {
-  readonly recordings: RecordingLog;
-  private readonly active = new Map<number, { ev: RecordingEvent; cancelled: boolean }>();
-
-  constructor(name: string, options: Omit<DispatcherOptions, "cs"> = {}) {
-    super(name, { ...options, cs: true });
-    this.recordings = registerLog(this);
-  }
+export class WallClockRecordingDispatch extends RecordingMixin(CSBQCVED) {
+  private readonly live = new Map<number, RecordingEvent>();
+  private readonly cancelled = new Set<number>();
 
   get now(): number {
-    return monotonicSeconds();
+    return performance.now() / 1000;
   }
 
-  /**
-   * Asks a running recording event to stop; its PREEMPTED record is
-   * written when it returns. Returns whether it asked.
-   */
+  clockNow(): number {
+    return this.now;
+  }
+
+  override dispatch(event: Event, ...args: unknown[]): void {
+    if (!(event instanceof RecordingEvent)) return super.dispatch(event, ...args);
+    if (!this.dispatchSwitch) throw new Error("dispatch switch is off");
+    event.eventDispatch = this;
+    event.dispatch(this, ...args); // keeps the arguments; the quote is ignored
+    event.startedAt = this.now;
+    const id = event.getId();
+    this.live.set(id, event);
+    const task = (async () => {
+      await Handoff.at("dispatch");
+      event.dispatchFailed = false;
+      try {
+        event.outcome = await event.runOutcome(this, ...args);
+      } catch (e) {
+        event.dispatchFailed = true;
+        this.logException("run_outcome", event, e);
+      }
+      await Handoff.at("finish");
+      await this.dispatchFinish(event, ...args);
+    })();
+    this.threadRegistry.set(id, task);
+  }
+
+  outcomeOf(event: RecordingEvent): unknown {
+    return event.outcome;
+  }
+
+  override wasPreempted(event: RecordingEvent): boolean {
+    const id = event.getId();
+    this.live.delete(id);
+    return this.cancelled.delete(id);
+  }
+
+  /** Asks a running recording event to stop; its PREEMPTED record is written when it returns. */
   cancel(eventId: number): boolean {
-    const r = this.active.get(eventId);
-    if (!r) return false;
-    r.cancelled = true;
-    r.ev.requestPreempt();
+    const event = this.live.get(eventId);
+    if (!event) return false;
+    this.cancelled.add(eventId);
+    event.requestPreempt();
     return true;
   }
 
   /** Recording events running now. */
   get runningRecordings(): number[] {
-    return [...this.active.keys()];
-  }
-
-  protected override startEvent(event: Event, env: Env, args: unknown[]): void {
-    if (!(event instanceof RecordingEvent)) return super.startEvent(event, env, args);
-    event.dispatch(env, args); // inline: keeps the arguments; the quote is ignored
-    const startedAt = this.now;
-    const entry = { ev: event, cancelled: false };
-    this.active.set(env.id, entry);
-    this.live++;
-    void this.runRecording(event, env, args, startedAt, entry);
-  }
-
-  private async runRecording(
-    ev: RecordingEvent, env: Env, args: unknown[], startedAt: number, entry: { cancelled: boolean },
-  ): Promise<void> {
-    try {
-      await Handoff.at("dispatch");
-      let outcome: unknown;
-      let failed = false;
-      try {
-        outcome = await ev.runOutcome(env, args);
-      } catch (e) {
-        failed = true;
-        this.logger("error", `${this.name}: ${env.name}@${env.id} run_outcome failed`, e);
-      }
-      await Handoff.at("finish");
-      this.active.delete(env.id);
-      if (failed) return;
-      const t = this.now;
-      if (entry.cancelled) {
-        this.recordings.append(record(env, ev, args, startedAt, t, PREEMPTED,
-          { ...preemptFields(env, ev, t - startedAt), partial_outcome: outcome }));
-      } else {
-        this.recordings.append(record(env, ev, args, startedAt, t, outcome, {}));
-      }
-    } finally {
-      this.live--;
-    }
+    return [...this.live.keys()];
   }
 }
