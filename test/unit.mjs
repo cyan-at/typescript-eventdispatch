@@ -374,7 +374,16 @@ async function withSim(cls, events, body) {
   try { await body(d, bb); } finally { Handoff.hook = null; d.stop(); await d.join(); }
 }
 
-const quiet = (d) => until(() => d.queueLength === 0 && d.scheduledEvents === 0 && d.liveEvents === 0);
+// Nothing queued, scheduled or live, held for 20 polls in a row: between
+// taking an item off the queue and scheduling it, all three read zero for
+// a moment, so one reading is not enough.
+const quiet = (d) => {
+  let stable = 0;
+  return until(() => {
+    stable = d.queueLength === 0 && d.scheduledEvents === 0 && d.liveEvents === 0 ? stable + 1 : 0;
+    return stable >= 20;
+  });
+};
 
 test("a sim run is deterministic, whatever the timing", async () => {
   const runs = [];
